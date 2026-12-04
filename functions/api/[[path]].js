@@ -1,4 +1,27 @@
 // Backend Paybiru di Cloudflare Pages Functions + D1 (database)
+function crc16(str) {
+  let crc = 0xFFFF;
+  for (let i = 0; i < str.length; i++) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function buildDynamicQris(staticPayload, amount) {
+  // buang tag 63 (CRC) lama: 6304 + 4 karakter
+  let p = staticPayload.replace(/6304[0-9A-Fa-f]{4}$/, '');
+  // tag 01: 11 (statis) -> 12 (dinamis)
+  p = p.replace('010211', '010212');
+  // buang tag 54 lama jika ada
+  p = p.replace(/54\d{2}[\d.]+(?=58)/, '');
+  // sisipkan tag 54 (nominal) tepat sebelum tag 58 (negara)
+  const amt = String(amount);
+  const tag54 = '54' + String(amt.length).padStart(2, '0') + amt;
+  p = p.replace('5802ID', tag54 + '5802ID');
+  // hitung CRC atas seluruh payload + "6304"
+  return p + '6304' + crc16(p + '6304');
+}
+
 const enc = new TextEncoder();
 let schemaReady = null;
 
@@ -14,7 +37,8 @@ function config(env) {
     allowed: String(env.ALLOWED_AMOUNTS || '249000').split(',').map(s => Number(s.trim())).filter(Boolean),
     ttl: Number(env.ORDER_TTL_MIN || 15) * 60000,
     grace: Number(env.GRACE_MIN || 3) * 60000,
-    autoConfirm: String(env.AUTO_CONFIRM || '1') === '1'
+    autoConfirm: String(env.AUTO_CONFIRM || '1') === '1',
+    qrisStatic: env.QRIS_STATIC || ''
   };
   if (c.adminToken.length < 24 || c.webhookSecret.length < 24 || c.adminToken === c.webhookSecret)
     throw fail(500, 'ADMIN_TOKEN / WEBHOOK_SECRET belum diisi dengan benar (min 24 karakter, harus beda).');
@@ -52,8 +76,10 @@ async function readJson(request) {
 
 function pubOrder(o, cfg, now = Date.now()) {
   const status = o.status === 'PENDING' && now > o.expires_at + cfg.grace ? 'EXPIRED' : o.status;
-  return { id: o.id, status, baseAmount: o.base_amount, uniqueCode: o.unique_code, totalAmount: o.total_amount,
+  const out = { id: o.id, status, baseAmount: o.base_amount, uniqueCode: o.unique_code, totalAmount: o.total_amount,
     createdAt: o.created_at, expiresAt: o.expires_at, paidAt: o.paid_at || null };
+  if (status === 'PENDING' && cfg.qrisStatic) out.qris = buildDynamicQris(cfg.qrisStatic, o.total_amount);
+  return out;
 }
 
 // ---------- Parsing notifikasi (toleran terhadap nama field) ----------
@@ -235,5 +261,5 @@ async function route(request, env) {
     }
   }
   throw fail(404, 'Not found');
-  }
-      
+                                                                      }
+    
